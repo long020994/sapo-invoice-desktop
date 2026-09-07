@@ -322,6 +322,7 @@ class InvoiceDesktopApp:
         ctk.CTkSegmentedButton(discount_box, values=["VND", "%"], variable=self.invoice_discount_type_var, width=75, height=29, corner_radius=7).pack(side="left", padx=(5, 6), pady=5)
         ctk.CTkButton(footer, text="Sửa dòng", command=self.edit_selected, height=35, corner_radius=9, fg_color="#E8F2FC", hover_color="#D9EBFA", text_color="#264A70").pack(side="right")
         ctk.CTkButton(footer, text="Xóa dòng", command=self.delete_selected_row, height=35, corner_radius=9, fg_color="#FFF1F2", hover_color="#FFE0E4", text_color="#B42340").pack(side="right", padx=(0, 8))
+        ctk.CTkButton(footer, text="＋ Thêm dòng", command=self.add_invoice_row, height=35, corner_radius=9).pack(side="right", padx=(0, 8))
         ctk.CTkButton(
             footer, text="XUẤT EXCEL SAPO", command=self.export_excel,
             height=35, width=165, corner_radius=9, fg_color="#1688F0", hover_color="#0875D1", font=ctk.CTkFont("Segoe UI", 11, "bold"),
@@ -1227,12 +1228,26 @@ class InvoiceDesktopApp:
         focus_fields = {"#5": "sku", "#6": "qty", "#7": "price", "#8": "sale"}
         self.edit_selected(focus_fields.get(column))
 
-    def edit_selected(self, focus_field=None):
+    def add_invoice_row(self):
+        if self.busy:
+            return
+        if not self.results:
+            return messagebox.showinfo(APP_NAME, "Hãy đọc hóa đơn trước khi thêm dòng.")
+        source = self.results[0]
+        row = {key: source.get(key) for key in ("invoice_index", "invoice_filename", "invoice_summary")}
+        row.update(original_name="Dòng thêm thủ công", qty=1, price=0, matched=False, suggestions=[])
+        self.results.append(row)
+        self.refresh_results()
+        self.result_tree.selection_set(str(len(self.results) - 1))
+        self.edit_selected(adding=True)
+
+    def edit_selected(self, focus_field=None, adding=False):
         selected = self.result_tree.selection()
         if not selected:
             return messagebox.showinfo(APP_NAME, "Hãy chọn một dòng cần sửa.")
         index = int(selected[0])
         item = self.results[index]
+        saved = False
         dialog = tk.Toplevel(self.root)
         dialog.title("Sửa kết quả")
         dialog.geometry("780x760")
@@ -1334,6 +1349,7 @@ class InvoiceDesktopApp:
             select_all_on_double_click(editable)
 
         def save():
+            nonlocal saved
             previous_sku = str(item.get("sku") or "").strip()
             previous_barcode = str(item.get("barcode") or "").strip()
             previous_product_name = str(item.get("sapo_name") or "").strip()
@@ -1400,9 +1416,15 @@ class InvoiceDesktopApp:
                 item["barcode"] = barcode_var.get().strip()
                 baseline_barcode = str(chosen.get("barcode") or "").strip() if chosen else previous_barcode
                 item["barcode_changed"] = item["barcode"] != baseline_barcode
+            if adding:
+                if not item.get("matched"):
+                    return messagebox.showerror(APP_NAME, "Hãy chọn sản phẩm trong danh mục hoặc bấm Tạo sản phẩm mới.", parent=dialog)
+                item["original_name"] = selected_name
+            item["total"] = item["qty"] * item["price"]
             generated = list(invoice_engine.generate_missing_skus([item]))
             if generated:
                 self.results[index] = generated[0]
+            saved = True
             dialog.destroy()
             self.refresh_results()
 
@@ -1425,6 +1447,11 @@ class InvoiceDesktopApp:
         target = editable_entries.get(focus_field)
         if target:
             dialog.after(120, lambda: (target.focus_set(), target.selection_range(0, "end")))
+        if adding:
+            self.root.wait_window(dialog)
+            if not saved:
+                self.results = [result for result in self.results if result is not item]
+                self.refresh_results()
 
     def suggest_new_sku(self, name, barcode=""):
         barcode = str(barcode or "").strip()
@@ -1449,13 +1476,14 @@ class InvoiceDesktopApp:
     def suggest_next_numeric_sku(self):
         """Đề xuất mã tăng dần theo SKU số đang có, tránh ảnh hưởng barcode dài/GTIN."""
         used_skus = set()
-        for product in invoice_engine.product_index.products:
+        for product in [*invoice_engine.product_index.products, *getattr(self, "results", []), *getattr(self, "_live_sku_records", [])]:
             sku = str(product.get("sku") or "").strip()
             if sku:
                 used_skus.add(sku)
         # Dãy mã mới dành riêng bắt đầu từ 14444. Không lấy SKU số lớn nhất
         # vì danh mục còn có các mã nhà cung cấp/barcode như 142145 hoặc GTIN.
-        cursor = max(14443, int(getattr(self, "_next_numeric_sku", 14443)))
+        internal_codes = [int(code) for code in used_skus if code.isdigit() and len(code) == 5 and int(code) >= 14444]
+        cursor = max(14443, int(getattr(self, "_next_numeric_sku", 14443)), *internal_codes)
         candidate = cursor + 1
         while str(candidate) in used_skus:
             candidate += 1
@@ -1463,6 +1491,39 @@ class InvoiceDesktopApp:
         return str(candidate)
 
     def open_new_product_dialog(self, parent, initial_name="", initial_sale_price=""):
+        config = self.get_sapo_config()
+        if not config:
+            return None
+        try:
+            self.set_status("Đang kiểm tra mã sản phẩm mới nhất trên Sapo…")
+            waiting = tk.Toplevel(parent)
+            waiting.title("Kiểm tra SKU")
+            waiting.transient(parent)
+            waiting.grab_set()
+            ttk.Label(waiting, text="Đang kiểm tra mã mới nhất trên Sapo…", padding=24).pack()
+            outcome = {}
+            def fetch_codes():
+                try:
+                    outcome["products"] = sapo_direct.download_products(sapo_direct.SapoApiClient(config))
+                except Exception as exc:
+                    outcome["error"] = exc
+            def poll_codes():
+                if outcome:
+                    waiting.destroy()
+                else:
+                    waiting.after(100, poll_codes)
+            threading.Thread(target=fetch_codes, daemon=True).start()
+            waiting.after(100, poll_codes)
+            self.root.wait_window(waiting)
+            if not outcome:
+                return None
+            if "error" in outcome:
+                raise outcome["error"]
+            products = outcome["products"]
+            self._live_sku_records = [variant for _, variant, _ in sapo_direct.iter_variants(products)]
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Chưa kiểm tra được SKU trên Sapo: {exc}", parent=parent)
+            return None
         dialog = tk.Toplevel(parent)
         dialog.title("Tạo sản phẩm mới")
         dialog.geometry("620x510")
@@ -1504,6 +1565,9 @@ class InvoiceDesktopApp:
             image_url = image_var.get().strip()
             if not name or not sku:
                 return messagebox.showerror(APP_NAME, "Tên sản phẩm và SKU là bắt buộc.", parent=dialog)
+            records = [*invoice_engine.product_index.products, *self.results, *self._live_sku_records]
+            if any(str(record.get("sku") or "").strip().casefold() == sku.casefold() for record in records):
+                return messagebox.showerror(APP_NAME, f"SKU {sku} đã tồn tại. Hãy dùng mã khác.", parent=dialog)
             if image_url and not image_url.lower().startswith(("http://", "https://")):
                 return messagebox.showerror(APP_NAME, "Image URL phải bắt đầu bằng http:// hoặc https://.", parent=dialog)
             try:

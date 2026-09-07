@@ -4,6 +4,7 @@
 .vendor-v22/
 .vendor-v26/
 vendor-runtime/
+vendor-runtime38/
 .python314-nuget/
 .python314-src-extract/
 .pythonbuild/

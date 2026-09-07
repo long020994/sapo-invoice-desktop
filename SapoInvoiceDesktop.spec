@@ -1,5 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_data_files
+import customtkinter
+
+if not callable(getattr(customtkinter, 'set_appearance_mode', None)):
+    raise RuntimeError('CustomTkinter is incomplete. Reinstall the build dependencies before packaging.')
 
 pdf_preview_data = collect_data_files('pypdfium2') + collect_data_files('pypdfium2_raw')
 customtkinter_data = collect_data_files('customtkinter')

@@ -170,6 +170,11 @@ class SapoApiClient:
         )
 
     def create_product(self, name, sku, barcode="", sale_price=0, unit_name="", image_url=""):
+        # Recheck immediately before writing: the desktop catalog may be stale.
+        existing = download_products(self)
+        if any(clean_text(record.get("sku")).casefold() == clean_text(sku).casefold()
+               for _, record, _ in iter_variants(existing)):
+            raise ValueError(f"SKU {sku} đã tồn tại trên Sapo. Hãy chọn mã khác trước khi tạo sản phẩm.")
         variant = {
             "option1": "Default Title",
             "price": str(round(float(sale_price or 0))),
