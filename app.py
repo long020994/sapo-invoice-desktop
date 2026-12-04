@@ -1,10 +1,13 @@
 import json
+import math
 import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import unicodedata
+import zipfile
 from pathlib import Path
 from io import BytesIO
 from urllib.request import Request, urlopen
@@ -18,8 +21,17 @@ try:
 except ImportError:
     pdfium = None
 
+try:
+    import rarfile
+except (ImportError, OSError, PermissionError):
+    rarfile = None
+
 
 APP_NAME = "Sapo Invoice Desktop"
+INVOICE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
+ARCHIVE_EXTENSIONS = {".zip", ".rar"}
+MAX_ARCHIVE_FILES = 100
+MAX_ARCHIVE_BYTES = 200 * 1024 * 1024
 BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 DATA_DIR = Path(os.getenv("LOCALAPPDATA", Path.home())) / "SapoInvoiceDesktop"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -91,30 +103,57 @@ class InvoiceDesktopApp:
         self.root.configure(fg_color="#F4F7FB")
         self.config_store = ConfigStore(DATA_DIR / "settings.json")
         self.config = self.config_store.load()
+        self.dark_mode = bool(self.config.get("dark_mode", False))
+        self._set_appearance_mode()
         self.files = []
+        self.file_source_labels = {}
+        self._archive_tempdirs = []
         self.results = []
         self.busy = False
         self.reanalyze_after_busy = False
         self._style()
         self._build()
+        self._apply_theme_colors()
+        self.root.protocol("WM_DELETE_WINDOW", self.close_app)
         self.set_status("Sẵn sàng. Chọn ảnh hoặc PDF hóa đơn để bắt đầu.")
+        self._catalog_stamp = None
+        self.root.after(500, self.watch_local_catalog)
+
+    def watch_local_catalog(self):
+        try:
+            path = Path(self.db_var.get().strip() or DATABASE_PATH)
+            stamp = (str(path), path.stat().st_mtime_ns)
+            if not self.busy and not self.results and stamp != self._catalog_stamp:
+                self.configure_catalog_runtime(path)
+                self._catalog_stamp = stamp
+                self.set_status("Đã nạp danh mục trên máy. Có thể bấm Cập nhật từ Sapo để tải bản mới.")
+        except (OSError, ValueError) as exc:
+            self.set_status(f"Chưa nạp được danh mục trên máy: {exc}")
+        finally:
+            self.root.after(5000, self.watch_local_catalog)
 
     def _style(self):
+        dark = getattr(self, "dark_mode", False)
+        base = "#111827" if dark else "#F4F7FB"
+        card = "#182235" if dark else "#FFFFFF"
+        text = "#D8E3F0" if dark else "#25364A"
+        muted = "#AAB9CC" if dark else "#34495E"
+        line = "#31415A" if dark else "#DCE5EF"
         style = ttk.Style()
         if "clam" in style.theme_names():
             style.theme_use("clam")
-        style.configure("TFrame", background="#F4F7FB")
-        style.configure("TLabel", background="#F4F7FB", foreground="#25364A", font=("Segoe UI", 9))
-        style.configure("TCheckbutton", background="#F4F7FB")
-        style.configure("TRadiobutton", background="#F4F7FB")
-        style.configure("Card.TFrame", background="#FFFFFF")
-        style.configure("Card.TLabel", background="#FFFFFF", foreground="#25364A", font=("Segoe UI", 9))
-        style.configure("Card.TCheckbutton", background="#FFFFFF", foreground="#34495E")
-        style.configure("Card.TRadiobutton", background="#FFFFFF", foreground="#34495E")
-        style.configure("TLabelframe", background="#FFFFFF", bordercolor="#DCE5EF", relief="solid")
-        style.configure("TLabelframe.Label", background="#FFFFFF", foreground="#264A70", font=("Segoe UI", 10, "bold"))
-        style.configure("Title.TLabel", font=("Segoe UI", 20, "bold"), foreground="#123B63")
-        style.configure("Section.TLabel", font=("Segoe UI", 11, "bold"), foreground="#123B63")
+        style.configure("TFrame", background=base)
+        style.configure("TLabel", background=base, foreground=text, font=("Segoe UI", 9))
+        style.configure("TCheckbutton", background=base, foreground=text)
+        style.configure("TRadiobutton", background=base, foreground=text)
+        style.configure("Card.TFrame", background=card)
+        style.configure("Card.TLabel", background=card, foreground=text, font=("Segoe UI", 9))
+        style.configure("Card.TCheckbutton", background=card, foreground=muted)
+        style.configure("Card.TRadiobutton", background=card, foreground=muted)
+        style.configure("TLabelframe", background=card, bordercolor=line, relief="solid")
+        style.configure("TLabelframe.Label", background=card, foreground="#57A7FF" if dark else "#264A70", font=("Segoe UI", 10, "bold"))
+        style.configure("Title.TLabel", font=("Segoe UI", 20, "bold"), foreground="#E8F1FC" if dark else "#123B63")
+        style.configure("Section.TLabel", font=("Segoe UI", 11, "bold"), foreground="#E8F1FC" if dark else "#123B63")
         style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(15, 9), foreground="#FFFFFF", background="#1688F0", bordercolor="#1688F0")
         style.map("Primary.TButton", background=[("active", "#0875D1"), ("disabled", "#A7C8E8")])
         style.configure("Export.TButton", font=("Segoe UI", 9, "bold"), padding=(12, 7), foreground="#FFFFFF", background="#1688F0", bordercolor="#1688F0")
@@ -123,12 +162,12 @@ class InvoiceDesktopApp:
         style.map("Secondary.TButton", background=[("active", "#D9EBFA")])
         style.configure("Preview.TButton", font=("Segoe UI", 10, "bold"), padding=(7, 5), foreground="#EAF2FA", background="#273447", bordercolor="#3D4B60")
         style.map("Preview.TButton", background=[("active", "#37465C"), ("disabled", "#1F2937")], foreground=[("disabled", "#68758A")])
-        style.configure("Treeview", rowheight=37, font=("Segoe UI", 9), background="#FFFFFF", fieldbackground="#FFFFFF", bordercolor="#E2E9F1")
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), foreground="#36516D", background="#F1F5F9", padding=(7, 9), relief="flat")
-        style.map("Treeview", background=[("selected", "#D9ECFF")], foreground=[("selected", "#123B63")])
-        style.configure("TNotebook", background="#EEF4FA", borderwidth=0)
-        style.configure("TNotebook.Tab", font=("Segoe UI", 10, "bold"), padding=(16, 9), background="#E6EDF5", foreground="#536A80")
-        style.map("TNotebook.Tab", background=[("selected", "#FFFFFF")], foreground=[("selected", "#123B63")])
+        style.configure("Treeview", rowheight=37, font=("Segoe UI", 9), background=card, fieldbackground=card, foreground=text, bordercolor=line)
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), foreground="#BFD1E5" if dark else "#36516D", background="#243143" if dark else "#F1F5F9", padding=(7, 9), relief="flat")
+        style.map("Treeview", background=[("selected", "#254E78" if dark else "#D9ECFF")], foreground=[("selected", "#FFFFFF" if dark else "#123B63")])
+        style.configure("TNotebook", background=base, borderwidth=0)
+        style.configure("TNotebook.Tab", font=("Segoe UI", 10, "bold"), padding=(16, 9), background="#243143" if dark else "#E6EDF5", foreground="#BFD1E5" if dark else "#536A80")
+        style.map("TNotebook.Tab", background=[("selected", card)], foreground=[("selected", "#E8F1FC" if dark else "#123B63")])
 
     def _build(self):
         shell = ctk.CTkFrame(self.root, fg_color="#F4F7FB", corner_radius=0)
@@ -165,6 +204,14 @@ class InvoiceDesktopApp:
         ctk.CTkFrame(sidebar_footer, fg_color="#203552", height=1, corner_radius=0).pack(fill="x", pady=(0, 14))
         ctk.CTkLabel(sidebar_footer, text="●  Máy chủ cục bộ", text_color="#55D7AC", font=ctk.CTkFont("Segoe UI", 10, "bold")).pack(anchor="w")
         ctk.CTkLabel(sidebar_footer, text="Sapo Invoice Desktop", text_color="#7188A4", font=ctk.CTkFont("Segoe UI", 9)).pack(anchor="w", pady=(3, 0))
+        self.theme_button = ctk.CTkButton(
+            sidebar_footer,
+            text="☀  Chế độ sáng" if self.dark_mode else "☾  Chế độ tối",
+            command=self.toggle_dark_mode,
+            height=32, corner_radius=8, fg_color="#203552", hover_color="#2B4568",
+            text_color="#D6E4F5", anchor="w", font=ctk.CTkFont("Segoe UI", 10, "bold"),
+        )
+        self.theme_button.pack(fill="x", pady=(14, 0))
 
         main = ctk.CTkFrame(shell, fg_color="#F4F7FB", corner_radius=0)
         main.pack(side="left", fill="both", expand=True)
@@ -208,6 +255,84 @@ class InvoiceDesktopApp:
             selected = key == self.active_page
             button.configure(fg_color="#1688F0" if selected else "transparent", hover_color="#1688F0" if selected else "#142746", text_color="#FFFFFF" if selected else "#B9C7D8")
 
+    def toggle_dark_mode(self):
+        """Đổi giao diện ngay lập tức và ghi nhớ lựa chọn cho lần mở sau."""
+        self.dark_mode = not self.dark_mode
+        self.config["dark_mode"] = self.dark_mode
+        self.config_store.save(self.config)
+        self._set_appearance_mode()
+        self._style()
+        self._apply_theme_colors()
+        self.theme_button.configure(text="☀  Chế độ sáng" if self.dark_mode else "☾  Chế độ tối")
+
+    def _set_appearance_mode(self):
+        setter = getattr(ctk, "set_appearance_mode", None)
+        if callable(setter):
+            setter("dark" if self.dark_mode else "light")
+
+    def _apply_theme_colors(self):
+        """Chuyển các màu cố định của giao diện sang bảng màu tối mà không đổi logic màn hình."""
+        dark_colors = {
+            "#F4F7FB": "#111827", "#FFFFFF": "#182235", "#F7FAFD": "#1D2939",
+            "#F6F9FD": "#202C3D", "#EEF4FA": "#202C3D", "#E8F2FC": "#243A54",
+            "#E6EDF5": "#243143", "#DCE6F0": "#31415A", "#E2EAF2": "#31415A",
+            "#DCE5EF": "#31415A", "#D9EBFA": "#2E4A69", "#D9ECFF": "#254E78",
+            "#0E1B2E": "#E8F1FC", "#10213A": "#E8F1FC", "#25364A": "#D8E3F0",
+            "#34495E": "#CAD8E8", "#40566E": "#C2D0E0", "#52667C": "#B5C3D5",
+            "#607086": "#AAB9CC", "#6A7B90": "#AAB9CC", "#718096": "#AAB9CC",
+            "#36516D": "#BFD1E5", "#264A70": "#B8D7FF", "#123B63": "#E8F1FC",
+            "#FFF4E8": "#493727", "#EAF8EF": "#1F443A", "#FFF1F2": "#452A37",
+            "#FFE0E4": "#613447", "#B42340": "#FFB4C1",
+        }
+
+        def apply_to(widget):
+            originals = getattr(widget, "_sapo_light_colors", None)
+            if originals is None:
+                originals = {}
+                for option in ("fg_color", "bg_color", "border_color", "text_color", "hover_color",
+                               "highlightbackground", "highlightcolor", "selectbackground", "selectforeground",
+                               "background", "foreground"):
+                    try:
+                        value = widget.cget(option)
+                    except (tk.TclError, ValueError):
+                        continue
+                    if isinstance(value, str):
+                        originals[option] = value
+                setattr(widget, "_sapo_light_colors", originals)
+            updates = {}
+            for option, original in originals.items():
+                wanted = dark_colors.get(original.upper(), original) if self.dark_mode else original
+                if wanted != original or self.dark_mode:
+                    updates[option] = wanted
+            if updates:
+                try:
+                    widget.configure(**updates)
+                except (tk.TclError, ValueError):
+                    pass
+            for child in widget.winfo_children():
+                apply_to(child)
+
+        self.root.configure(fg_color="#111827" if self.dark_mode else "#F4F7FB")
+        apply_to(self.root)
+        self._apply_tree_row_theme()
+
+    def _apply_tree_row_theme(self):
+        """Treeview không kế thừa màu từ CTk, nên trạng thái hàng cần đặt riêng."""
+        if not hasattr(self, "result_tree"):
+            return
+        if self.dark_mode:
+            self.result_tree.tag_configure("matched", background="#182235", foreground="#E6EDF7")
+            self.result_tree.tag_configure("attention", background="#493727", foreground="#FFF1DB")
+            self.result_tree.tag_configure("new", background="#1F443A", foreground="#E0FFF0")
+        else:
+            self.result_tree.tag_configure("matched", background="#FFFFFF", foreground="#25364A")
+            self.result_tree.tag_configure("attention", background="#FFF4E8", foreground="#25364A")
+            self.result_tree.tag_configure("new", background="#EAF8EF", foreground="#25364A")
+
+    def close_app(self):
+        self._cleanup_archive_files()
+        self.root.destroy()
+
     def _build_invoice_tab(self):
         workspace = tk.PanedWindow(
             self.invoice_tab, orient="horizontal", sashwidth=8, sashrelief="flat",
@@ -228,7 +353,7 @@ class InvoiceDesktopApp:
 
         controls = ctk.CTkFrame(upload_card, fg_color="transparent")
         controls.pack(fill="x", padx=18, pady=(0, 10))
-        ctk.CTkButton(controls, text="＋  Chọn ảnh/PDF", command=self.choose_files, height=36, corner_radius=9, fg_color="#1688F0", hover_color="#0875D1", font=ctk.CTkFont("Segoe UI", 11, "bold")).pack(side="left")
+        ctk.CTkButton(controls, text="＋  Chọn ảnh/PDF/ZIP", command=self.choose_files, height=36, corner_radius=9, fg_color="#1688F0", hover_color="#0875D1", font=ctk.CTkFont("Segoe UI", 11, "bold")).pack(side="left")
         ctk.CTkButton(controls, text="Xóa danh sách", command=self.clear_files, height=36, corner_radius=9, fg_color="#E8F2FC", hover_color="#D9EBFA", text_color="#264A70", font=ctk.CTkFont("Segoe UI", 11, "bold")).pack(side="left", padx=8)
         ctk.CTkLabel(controls, text="Cách xử lý:", text_color="#52667C", font=ctk.CTkFont("Segoe UI", 10, "bold")).pack(side="left", padx=(24, 6))
         self.mode_var = tk.StringVar(value="single_invoice")
@@ -265,7 +390,7 @@ class InvoiceDesktopApp:
             ("Tệp đã chọn", self.metric_files_var, "#1688F0"),
             ("Mặt hàng", self.metric_items_var, "#F59E0B"),
             ("Tổng số lượng", self.metric_qty_var, "#10A37F"),
-            ("Tổng tiền nhập", self.metric_total_var, "#E43D68"),
+            ("Tổng tiền nhập sau giảm giá", self.metric_total_var, "#E43D68"),
         )
         for column, (label, variable, accent) in enumerate(metric_specs):
             card = ctk.CTkFrame(metrics, fg_color="#FFFFFF", corner_radius=14, border_width=1, border_color="#DCE6F0")
@@ -300,21 +425,21 @@ class InvoiceDesktopApp:
         self.result_tree.configure(yscrollcommand=scrollbar.set)
         self.result_tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
-        self.result_tree.tag_configure("matched", background="#FFFFFF")
-        self.result_tree.tag_configure("attention", background="#FFF4E8")
-        self.result_tree.tag_configure("new", background="#EAF8EF")
+        self._apply_tree_row_theme()
         self.result_tree.bind("<Double-1>", self.open_editor_from_tree_event)
         self.result_tree.bind("<Delete>", lambda _event: self.delete_selected_row())
 
         footer = ctk.CTkFrame(result_card, fg_color="transparent")
         footer.pack(fill="x", padx=14, pady=(10, 14))
-        self.auto_sync_var = tk.BooleanVar(value=self.config.get("auto_sync_on_export", True))
+        self.auto_sync_var = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(
             footer, text="Đồng bộ sản phẩm và giá lên Sapo khi xuất",
             variable=self.auto_sync_var, text_color="#34495E", font=ctk.CTkFont("Segoe UI", 10),
         ).pack(side="left")
         self.invoice_discount_value_var = tk.StringVar(value="")
         self.invoice_discount_type_var = tk.StringVar(value="VND")
+        self.invoice_discount_value_var.trace_add("write", lambda *_args: self.refresh_results())
+        self.invoice_discount_type_var.trace_add("write", lambda *_args: self.refresh_results())
         discount_box = ctk.CTkFrame(footer, fg_color="#F6F9FD", corner_radius=9)
         discount_box.pack(side="left", padx=(14, 0))
         ctk.CTkLabel(discount_box, text="Giảm giá tổng đơn", text_color="#52667C", font=ctk.CTkFont("Segoe UI", 10, "bold")).pack(side="left", padx=(10, 6), pady=5)
@@ -420,7 +545,7 @@ class InvoiceDesktopApp:
                       fg_color="#1688F0", hover_color="#0875D1", font=ctk.CTkFont("Segoe UI", 10, "bold")).pack(side="right", padx=(9, 0))
         ctk.CTkButton(search_row, text="Sửa sản phẩm", command=self.edit_catalog_product, height=36, corner_radius=9,
                       fg_color="#E8F2FC", hover_color="#D9EBFA", text_color="#264A70").pack(side="right", padx=(9, 0))
-        ctk.CTkButton(search_row, text="Tải từ Sapo", command=self.download_catalog_from_sapo, height=36, corner_radius=9,
+        ctk.CTkButton(search_row, text="Cập nhật từ Sapo", command=self.download_catalog_from_sapo, height=36, corner_radius=9,
                       fg_color="#EAF8F2", hover_color="#D5F0E2", text_color="#167A58").pack(side="right", padx=(9, 0))
         ctk.CTkButton(search_row, text="Làm mới", command=self.refresh_product_catalog, height=36, corner_radius=9,
                       fg_color="#E8F2FC", hover_color="#D9EBFA", text_color="#264A70").pack(side="left", padx=(9, 0))
@@ -578,11 +703,8 @@ class InvoiceDesktopApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def configure_catalog_runtime(self, database_path):
-        invoice_engine.configure_runtime(
-            self.key_var.get().strip(), database_path,
-            DATA_DIR / "learning_rules.json", DATA_DIR / "price_history.json",
-            self.model_var.get().strip(),
-        )
+        records = json.loads(Path(database_path).read_text(encoding='utf-8'))
+        invoice_engine.product_index = invoice_engine.ProductIndex(records)
         # Dữ liệu vừa tải/sửa có thể thay đổi tên, SKU hoặc barcode; tạo lại
         # chỉ mục tìm kiếm để kết quả không bị giữ từ danh mục cũ.
         self.product_catalog_all = None
@@ -605,16 +727,17 @@ class InvoiceDesktopApp:
             return
         self.busy = True
         self.set_status("Đang tải danh mục sản phẩm từ Sapo…")
+        path = Path(self.db_var.get().strip() or DATABASE_PATH)
 
         def worker():
             try:
-                client = sapo_direct.SapoApiClient(sapo_config)
-                products = sapo_direct.download_products(client)
-                path = Path(self.db_var.get().strip() or DATABASE_PATH)
-                count = sapo_direct.save_database(products, path)
-                self.root.after(0, lambda: done(count, path))
+                from catalog_backup import backup_catalog
+                status = backup_catalog(sapo_config, path, DATA_DIR)
+                if not status['applied']:
+                    raise RuntimeError('Đã sao lưu, nhưng danh mục đang được sửa. Hãy cập nhật lại khi hoàn tất.')
+                self.root.after(0, lambda: done(status['count'], path))
             except Exception as exc:
-                self.root.after(0, lambda: failed(str(exc)))
+                self.root.after(0, lambda error=str(exc): failed(error))
 
         def done(count, path):
             self.busy = False
@@ -658,16 +781,23 @@ class InvoiceDesktopApp:
         if not sapo_config:
             return
         try:
-            product, variant = sapo_direct.SapoApiClient(sapo_config).create_product(
+            client = sapo_direct.SapoApiClient(sapo_config)
+            product, variant = client.create_product(
                 details["name"], details["sku"], details["barcode"], details["sale_price"],
                 details["unit_name"], details["image_url"],
+                cost_price=details["cost_price"],
+            )
+            cost_response = client.put_variant(variant["id"], {"cost": str(round(details["cost_price"]))})
+            sapo_direct._verify_sapo_update(
+                client, "variant", variant["id"],
+                {"cost": str(round(details["cost_price"]))}, cost_response,
             )
             self._save_catalog_record({
                 "name": product.get("name") or details["name"], "sku": variant.get("sku") or details["sku"],
                 "barcode": variant.get("barcode") or details["barcode"], "variant_id": variant.get("id"),
                 "product_id": product.get("id"), "unit_name": variant.get("unit") or details["unit_name"],
                 "image_url": details["image_url"], "price": float(variant.get("price") or details["sale_price"] or 0),
-                "cost": 0, "prices": [float(variant.get("price") or details["sale_price"] or 0)],
+                "cost": details["cost_price"], "prices": sorted({details["cost_price"], details["sale_price"]}),
             })
             self.set_status("Đã tạo sản phẩm mới trên Sapo và cập nhật danh mục.")
             messagebox.showinfo(APP_NAME, "Đã tạo sản phẩm mới trên Sapo.", parent=self.root)
@@ -1025,14 +1155,100 @@ class InvoiceDesktopApp:
     def preview_pan_move(self, event):
         self.preview_canvas.scan_dragto(event.x, event.y, gain=1)
 
+    def _cleanup_archive_files(self):
+        for directory in getattr(self, "_archive_tempdirs", []):
+            shutil.rmtree(directory, ignore_errors=True)
+        self._archive_tempdirs = []
+        self.file_source_labels = {}
+
+    def _save_archive_stream(self, stream, destination, size_hint=0):
+        if size_hint and size_hint > MAX_ARCHIVE_BYTES:
+            raise ValueError("Một tệp trong file nén lớn hơn 200 MB.")
+        written = 0
+        with open(destination, "wb") as output:
+            while chunk := stream.read(1024 * 1024):
+                written += len(chunk)
+                if written > MAX_ARCHIVE_BYTES:
+                    raise ValueError("Tổng dữ liệu giải nén vượt 200 MB.")
+                output.write(chunk)
+
+    def _extract_archive(self, archive_path):
+        """Giải nén an toàn chỉ các ảnh/PDF, không ghi đè hoặc giải nén ra thư mục người dùng."""
+        archive_path = Path(archive_path)
+        target_dir = Path(tempfile.mkdtemp(prefix="sapo-invoice-archive-"))
+        extracted = []
+        try:
+            if archive_path.suffix.lower() == ".zip":
+                with zipfile.ZipFile(archive_path) as archive:
+                    members = [member for member in archive.infolist() if not member.is_dir() and Path(member.filename).suffix.lower() in INVOICE_EXTENSIONS]
+                    if len(members) > MAX_ARCHIVE_FILES:
+                        raise ValueError(f"File nén có quá {MAX_ARCHIVE_FILES} ảnh/PDF hóa đơn.")
+                    if sum(member.file_size for member in members) > MAX_ARCHIVE_BYTES:
+                        raise ValueError("Tổng ảnh/PDF trong file nén lớn hơn 200 MB.")
+                    for index, member in enumerate(members, start=1):
+                        safe_name = f"{index:03d}_{Path(member.filename).name}"
+                        destination = target_dir / safe_name
+                        with archive.open(member) as stream:
+                            self._save_archive_stream(stream, destination, member.file_size)
+                        extracted.append((str(destination), f"{archive_path.name} › {Path(member.filename).name}"))
+            elif archive_path.suffix.lower() == ".rar":
+                if rarfile is None:
+                    raise ValueError("Bản ứng dụng này chưa có bộ đọc RAR. Hãy dùng ZIP hoặc cập nhật ứng dụng.")
+                with rarfile.RarFile(archive_path) as archive:
+                    members = [member for member in archive.infolist() if not member.isdir() and Path(member.filename).suffix.lower() in INVOICE_EXTENSIONS]
+                    if len(members) > MAX_ARCHIVE_FILES:
+                        raise ValueError(f"File nén có quá {MAX_ARCHIVE_FILES} ảnh/PDF hóa đơn.")
+                    if sum(member.file_size for member in members) > MAX_ARCHIVE_BYTES:
+                        raise ValueError("Tổng ảnh/PDF trong file nén lớn hơn 200 MB.")
+                    for index, member in enumerate(members, start=1):
+                        safe_name = f"{index:03d}_{Path(member.filename).name}"
+                        destination = target_dir / safe_name
+                        with archive.open(member) as stream:
+                            self._save_archive_stream(stream, destination, member.file_size)
+                        extracted.append((str(destination), f"{archive_path.name} › {Path(member.filename).name}"))
+            else:
+                raise ValueError("Định dạng nén chưa được hỗ trợ. Hãy dùng ZIP hoặc RAR.")
+            if not extracted:
+                raise ValueError("Không tìm thấy ảnh hoặc PDF hóa đơn trong file nén.")
+            self._archive_tempdirs.append(target_dir)
+            return extracted
+        except Exception:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise
+
     def choose_files(self):
         selected = filedialog.askopenfilenames(
-            title="Chọn ảnh hoặc PDF hóa đơn",
-            filetypes=[("Hóa đơn", "*.jpg *.jpeg *.png *.webp *.pdf"), ("Tất cả file", "*.*")],
+            title="Chọn ảnh, PDF hoặc file nén hóa đơn",
+            filetypes=[("Hóa đơn hoặc file nén", "*.jpg *.jpeg *.png *.webp *.pdf *.zip *.rar"), ("Tất cả file", "*.*")],
         )
         if not selected:
             return
-        self.files = list(selected)[:10]
+        self.files = []
+        self.results = []
+        self._cleanup_archive_files()
+        expanded = []
+        labels = {}
+        try:
+            for raw_path in selected:
+                path = Path(raw_path)
+                if path.suffix.lower() in ARCHIVE_EXTENSIONS:
+                    for extracted_path, label in self._extract_archive(path):
+                        expanded.append(extracted_path)
+                        labels[extracted_path] = label
+                elif path.suffix.lower() in INVOICE_EXTENSIONS:
+                    expanded.append(str(path))
+                else:
+                    raise ValueError(f"Không hỗ trợ định dạng: {path.name}")
+                if len(expanded) > MAX_ARCHIVE_FILES:
+                    raise ValueError(f"Chỉ hỗ trợ tối đa {MAX_ARCHIVE_FILES} ảnh/PDF trong một lần chọn.")
+        except Exception as exc:
+            self._cleanup_archive_files()
+            self.refresh_file_queue()
+            self.refresh_results()
+            self.clear_preview()
+            return messagebox.showerror(APP_NAME, f"Không thể mở file đã chọn:\n{exc}")
+        self.files = expanded
+        self.file_source_labels = labels
         self.results = []
         self.refresh_file_queue()
         self.file_list.selection_set(0)
@@ -1062,11 +1278,12 @@ class InvoiceDesktopApp:
         self.file_list.delete(0, "end")
         separate = self.mode_var.get() == "separate_invoices"
         for index, path in enumerate(self.files, start=1):
+            display_name = getattr(self, "file_source_labels", {}).get(path, Path(path).name)
             if separate:
                 state = "ĐANG XỬ LÝ" if index == 1 else "CHỜ"
-                self.file_list.insert("end", f"{index}. [{state}] {Path(path).name}")
+                self.file_list.insert("end", f"{index}. [{state}] {display_name}")
             else:
-                self.file_list.insert("end", f"{index}. {Path(path).name}")
+                self.file_list.insert("end", f"{index}. {display_name}")
 
     def advance_separate_invoice(self, exported_path):
         """Hoàn tất hóa đơn đầu hàng đợi rồi tự động đọc hóa đơn kế tiếp."""
@@ -1079,6 +1296,7 @@ class InvoiceDesktopApp:
         self.refresh_file_queue()
         self.refresh_results()
         if not self.files:
+            self._cleanup_archive_files()
             self.clear_preview()
             self.set_status(f"Đã xuất hóa đơn {exported_name}: {exported_path}. Đã xử lý xong toàn bộ danh sách.")
             return
@@ -1094,6 +1312,7 @@ class InvoiceDesktopApp:
         if self.busy:
             return
         self.files = []
+        self._cleanup_archive_files()
         self.results = []
         self.file_list.delete(0, "end")
         self.clear_preview()
@@ -1102,6 +1321,7 @@ class InvoiceDesktopApp:
 
     def clear_after_export(self, status_text):
         self.files = []
+        self._cleanup_archive_files()
         self.results = []
         self.file_list.delete(0, "end")
         self.clear_preview()
@@ -1192,14 +1412,38 @@ class InvoiceDesktopApp:
             ))
         quantity = sum(float(item.get("qty") or 0) for item in self.results)
         total = sum(float(item.get("qty") or 0) * float(item.get("price") or 0) for item in self.results)
-        self.summary_var.set(f"{len(self.results)} mặt hàng  •  Tổng SL {quantity:g}  •  {money(total)}")
+        discount = self.invoice_discount_amount(total)
+        payable_total = max(total - discount, 0)
+        summary = f"{len(self.results)} mặt hàng  •  Tổng SL {quantity:g}  •  {money(payable_total)}"
+        if discount:
+            summary += f" (đã giảm {money(discount)})"
+        self.summary_var.set(summary)
         if self.mode_var.get() == "separate_invoices" and self.files:
             self.metric_files_var.set(f"1 / {len(self.files)}")
         else:
             self.metric_files_var.set(str(len(self.files)))
         self.metric_items_var.set(str(len(self.results)))
         self.metric_qty_var.set(f"{quantity:g}")
-        self.metric_total_var.set(money(total))
+        self.metric_total_var.set(money(payable_total))
+
+    def invoice_discount_amount(self, invoice_total, strict=False):
+        """Trả về tiền giảm giá hợp lệ; khi đang gõ giá trị sai thì chỉ tạm coi là 0."""
+        raw_discount = self.invoice_discount_value_var.get().strip()
+        if not raw_discount:
+            return 0.0
+        try:
+            value = parse_user_number(raw_discount)
+        except ValueError:
+            if strict:
+                raise ValueError("Giảm giá tổng đơn phải là một số hợp lệ.")
+            return 0.0
+        discount_type = self.invoice_discount_type_var.get()
+        if value < 0 or (discount_type == "%" and value > 100):
+            if strict:
+                raise ValueError("Giảm giá không hợp lệ. Phần trăm phải từ 0 đến 100.")
+            return 0.0
+        amount = invoice_total * value / 100 if discount_type == "%" else value
+        return min(max(amount, 0), max(invoice_total, 0))
 
     def delete_selected_row(self):
         selected = self.result_tree.selection()
@@ -1288,7 +1532,7 @@ class InvoiceDesktopApp:
         combo.bind("<<ComboboxSelected>>", select_suggestion)
 
         def create_new_product():
-            details = self.open_new_product_dialog(dialog, product_var.get(), new_sale_var.get())
+            details = self.open_new_product_dialog(dialog, product_var.get(), new_sale_var.get(), price_var.get())
             if not details:
                 return
             product_var.set(details["name"])
@@ -1297,6 +1541,7 @@ class InvoiceDesktopApp:
             unit_var.set(details["unit_name"])
             image_url_var.set(details["image_url"])
             new_sale_var.set(str(details["sale_price"]))
+            price_var.set(str(details["cost_price"]))
             create_new_var.set(True)
             selected_catalog["product"] = None
 
@@ -1490,40 +1735,7 @@ class InvoiceDesktopApp:
         self._next_numeric_sku = candidate
         return str(candidate)
 
-    def open_new_product_dialog(self, parent, initial_name="", initial_sale_price=""):
-        config = self.get_sapo_config()
-        if not config:
-            return None
-        try:
-            self.set_status("Đang kiểm tra mã sản phẩm mới nhất trên Sapo…")
-            waiting = tk.Toplevel(parent)
-            waiting.title("Kiểm tra SKU")
-            waiting.transient(parent)
-            waiting.grab_set()
-            ttk.Label(waiting, text="Đang kiểm tra mã mới nhất trên Sapo…", padding=24).pack()
-            outcome = {}
-            def fetch_codes():
-                try:
-                    outcome["products"] = sapo_direct.download_products(sapo_direct.SapoApiClient(config))
-                except Exception as exc:
-                    outcome["error"] = exc
-            def poll_codes():
-                if outcome:
-                    waiting.destroy()
-                else:
-                    waiting.after(100, poll_codes)
-            threading.Thread(target=fetch_codes, daemon=True).start()
-            waiting.after(100, poll_codes)
-            self.root.wait_window(waiting)
-            if not outcome:
-                return None
-            if "error" in outcome:
-                raise outcome["error"]
-            products = outcome["products"]
-            self._live_sku_records = [variant for _, variant, _ in sapo_direct.iter_variants(products)]
-        except Exception as exc:
-            messagebox.showerror(APP_NAME, f"Chưa kiểm tra được SKU trên Sapo: {exc}", parent=parent)
-            return None
+    def open_new_product_dialog(self, parent, initial_name="", initial_sale_price="", initial_cost_price=""):
         dialog = tk.Toplevel(parent)
         dialog.title("Tạo sản phẩm mới")
         dialog.geometry("620x510")
@@ -1540,12 +1752,14 @@ class InvoiceDesktopApp:
         barcode_var = tk.StringVar(value=next_code)
         unit_var = tk.StringVar(value="Cái")
         sale_var = tk.StringVar(value=str(initial_sale_price or "0"))
+        cost_var = tk.StringVar(value=str(initial_cost_price))
         image_var = tk.StringVar(value="")
         fields = (
             ("Tên sản phẩm:", name_var),
             ("SKU:", sku_var),
             ("Barcode:", barcode_var),
             ("Đơn vị tính:", unit_var),
+            ("Giá vốn:", cost_var),
             ("Giá bán:", sale_var),
             ("Image URL:", image_var),
         )
@@ -1565,24 +1779,30 @@ class InvoiceDesktopApp:
             image_url = image_var.get().strip()
             if not name or not sku:
                 return messagebox.showerror(APP_NAME, "Tên sản phẩm và SKU là bắt buộc.", parent=dialog)
-            records = [*invoice_engine.product_index.products, *self.results, *self._live_sku_records]
+            records = [*invoice_engine.product_index.products, *self.results]
             if any(str(record.get("sku") or "").strip().casefold() == sku.casefold() for record in records):
                 return messagebox.showerror(APP_NAME, f"SKU {sku} đã tồn tại. Hãy dùng mã khác.", parent=dialog)
             if image_url and not image_url.lower().startswith(("http://", "https://")):
                 return messagebox.showerror(APP_NAME, "Image URL phải bắt đầu bằng http:// hoặc https://.", parent=dialog)
             try:
                 sale_price = parse_user_number(sale_var.get())
+                if not cost_var.get().strip():
+                    raise ValueError("Thiếu giá vốn")
+                cost_price = parse_user_number(cost_var.get())
+                if not math.isfinite(cost_price) or cost_price < 0:
+                    raise ValueError("Giá vốn không hợp lệ")
             except ValueError:
-                return messagebox.showerror(APP_NAME, "Giá bán không hợp lệ.", parent=dialog)
+                return messagebox.showerror(APP_NAME, "Hãy nhập giá vốn và giá bán hợp lệ.", parent=dialog)
             outcome.update({
                 "name": name, "sku": sku, "barcode": barcode,
                 "unit_name": unit_var.get().strip() or "Cái",
                 "sale_price": sale_price, "image_url": image_url,
+                "cost_price": cost_price,
             })
             dialog.destroy()
 
         actions = ttk.Frame(frame)
-        actions.grid(row=8, column=0, columnspan=2, sticky="e", pady=(22, 0))
+        actions.grid(row=9, column=0, columnspan=2, sticky="e", pady=(22, 0))
         ttk.Button(actions, text="Hủy", command=dialog.destroy).pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="TẠO SẢN PHẨM NÀY", command=save_new_product, style="Primary.TButton").pack(side="left")
         for entry in entries:
@@ -1724,6 +1944,7 @@ class InvoiceDesktopApp:
                     item["invoice_summary"] = summary
         product_updates_required = any(
             item.get("new_product")
+            or item.get("initial_cost_pending")
             or
             item.get("generated_sku")
             or item.get("sku_changed")
@@ -2480,8 +2701,9 @@ class InvoiceDesktopApp:
 
 
 def main():
-    ctk.set_appearance_mode("light")
-    ctk.set_default_color_theme("blue")
+    theme_setter = getattr(ctk, "set_default_color_theme", None)
+    if callable(theme_setter):
+        theme_setter("blue")
     root = ctk.CTk()
     InvoiceDesktopApp(root)
     root.mainloop()
