@@ -2,6 +2,7 @@ import base64
 import csv
 import ctypes
 import json
+import math
 import os
 import re
 import threading
@@ -53,6 +54,43 @@ def load_saved_config():
 
 def clean_text(value):
     return str(value or "").strip()
+
+
+def _same_sapo_value(field, actual, expected):
+    if field in ("price", "cost"):
+        try:
+            return round(float(actual or 0)) == round(float(expected or 0))
+        except (TypeError, ValueError):
+            return False
+    return clean_text(actual).casefold() == clean_text(expected).casefold()
+
+
+def _verify_sapo_update(client, resource_name, resource_id, fields, response):
+    """Chỉ xác nhận đồng bộ khi Sapo trả lại đúng các giá trị vừa gửi."""
+    resource = response.get(resource_name, {}) if isinstance(response, dict) else {}
+    if not isinstance(resource, dict) or not all(
+        _same_sapo_value(field, resource.get(field), value) for field, value in fields.items()
+    ):
+        fetched = (
+            client.get_variant(resource_id)
+            if resource_name == "variant"
+            else client.get_product(resource_id)
+        )
+        resource = fetched.get(resource_name, {}) if isinstance(fetched, dict) else {}
+    missing = [
+        field for field, value in fields.items()
+        if not _same_sapo_value(field, resource.get(field), value)
+    ]
+    if missing:
+        labels = {
+            "name": "tên sản phẩm", "sku": "SKU", "barcode": "barcode",
+            "unit": "đơn vị tính", "price": "giá bán", "cost": "giá vốn",
+        }
+        readable = ", ".join(labels.get(field, field) for field in missing)
+        raise RuntimeError(
+            f"Sapo chưa lưu đúng {readable}. Ứng dụng đã dừng xuất Excel để tránh lệch dữ liệu."
+        )
+    return resource
 
 
 def normalize_store(value):
@@ -138,14 +176,44 @@ class SapoApiClient:
         return self.put_variant(variant_id, {"sku": str(sku)})
 
     def get_variant(self, variant_id):
-        return self.get_json(f"/admin/variants/{int(variant_id)}.json")
+        response = self.get_json(f"/admin/variants/{int(variant_id)}.json")
+        variant = response.get("variant", {})
+        inventory_id = variant.get("inventory_item_id")
+        if inventory_id:
+            inventory = self.get_json(f"/admin/inventory_items/{int(inventory_id)}.json").get("inventory_item", {})
+            if "cost_price" in inventory:
+                variant["cost"] = inventory["cost_price"]
+        return response
+
+    def get_product(self, product_id):
+        return self.get_json(f"/admin/products/{int(product_id)}.json")
 
     def put_variant(self, variant_id, fields):
-        return self.request_json(
-            "PUT",
-            f"/admin/variants/{int(variant_id)}.json",
-            payload={"variant": {"id": int(variant_id), **dict(fields)}},
-        )
+        fields = dict(fields)
+        cost = fields.pop("cost", None)
+        response = self.request_json(
+            "PUT", f"/admin/variants/{int(variant_id)}.json",
+            payload={"variant": {"id": int(variant_id), **fields}},
+        ) if fields else self.get_json(f"/admin/variants/{int(variant_id)}.json")
+        if cost is not None:
+            number = float(cost)
+            if not math.isfinite(number) or number < 0:
+                raise ValueError("Giá vốn không hợp lệ")
+            inventory_id = response.get("variant", {}).get("inventory_item_id")
+            if not inventory_id:
+                inventory_id = self.get_json(f"/admin/variants/{int(variant_id)}.json").get("variant", {}).get("inventory_item_id")
+            if not inventory_id:
+                raise RuntimeError("Sapo không trả về mã tồn kho để lưu giá vốn")
+            path = f"/admin/inventory_items/{int(inventory_id)}.json"
+            self.request_json("PUT", path, payload={"inventory_item": {
+                "id": int(inventory_id), "cost_price": round(number),
+            }})
+            # Verify persisted cost with a fresh read, not an echoed PUT response.
+            inventory = self.get_json(path).get("inventory_item", {})
+            if "cost_price" not in inventory or not _same_sapo_value("cost", inventory["cost_price"], number):
+                raise RuntimeError("Sapo chưa lưu đúng giá vốn trong thông tin tồn kho")
+            response.setdefault("variant", {})["cost"] = inventory["cost_price"]
+        return response
 
     def put_product(self, product_id, fields):
         return self.request_json(
@@ -163,17 +231,37 @@ class SapoApiClient:
         image_url = clean_text(image_url)
         if not image_url.lower().startswith(("http://", "https://")):
             raise ValueError("Image URL phải bắt đầu bằng http:// hoặc https://")
-        return self.request_json(
+        response = self.request_json(
             "POST",
             f"/admin/products/{int(product_id)}/images.json",
             payload={"image": {"src": image_url}},
         )
+        image = response.get("image") if isinstance(response, dict) else None
+        if isinstance(image, dict) and image.get("id"):
+            return {"image": image}
 
-    def create_product(self, name, sku, barcode="", sale_price=0, unit_name="", image_url=""):
-        # Recheck immediately before writing: the desktop catalog may be stale.
-        existing = download_products(self)
+        # Một số phiên bản API không trả ảnh vừa tạo trong phản hồi POST.
+        # Đọc lại sản phẩm để chỉ coi là hoàn tất khi Sapo đã thực sự có ảnh.
+        for attempt in range(3):
+            product_response = self.get_product(product_id)
+            product = product_response.get("product", {}) if isinstance(product_response, dict) else {}
+            images = product.get("images") if isinstance(product.get("images"), list) else []
+            if images:
+                newest = images[0] if isinstance(images[0], dict) else {}
+                return {"image": newest}
+            if attempt < 2:
+                time.sleep(1)
+        raise RuntimeError(
+            "Sapo chưa xác nhận ảnh sản phẩm. Kiểm tra Image URL có truy cập công khai rồi xuất lại."
+        )
+
+    def create_product(self, name, sku, barcode="", sale_price=0, unit_name="", image_url="", cost_price=None):
+        if cost_price is None or not math.isfinite(float(cost_price)) or float(cost_price) < 0:
+            raise ValueError("Hãy nhập giá vốn hợp lệ trước khi tạo sản phẩm.")
+        # Reuse the catalog already loaded on this machine, including pending rows.
+        import invoice_engine
         if any(clean_text(record.get("sku")).casefold() == clean_text(sku).casefold()
-               for _, record, _ in iter_variants(existing)):
+               for record in invoice_engine.product_index.products):
             raise ValueError(f"SKU {sku} đã tồn tại trên Sapo. Hãy chọn mã khác trước khi tạo sản phẩm.")
         variant = {
             "option1": "Default Title",
@@ -210,6 +298,8 @@ def sync_invoice_products(client, items, progress=None):
         if not item.get("matched") or item.get("variant_id") is None:
             continue
         fields = {}
+        if item.get("initial_cost_pending"):
+            fields["cost"] = str(round(float(item["price"])))
         if (item.get("generated_sku") or item.get("sku_changed")) and clean_text(item.get("sku")):
             fields["sku"] = clean_text(item.get("sku"))
         if item.get("barcode_changed"):
@@ -218,13 +308,13 @@ def sync_invoice_products(client, items, progress=None):
         new_sale = round(float(item.get("new_sale_price") or old_sale))
         if new_sale != old_sale:
             fields["price"] = str(new_sale)
+        if item.get("unit_changed"):
+            fields["unit"] = clean_text(item.get("unit_name"))
         if fields:
             actions.append(("update", item, fields))
         product_fields = {}
         if item.get("product_name_changed") and clean_text(item.get("sapo_name")):
             product_fields["name"] = clean_text(item.get("sapo_name"))
-        if item.get("unit_changed") and clean_text(item.get("unit_name")):
-            fields["unit"] = clean_text(item.get("unit_name"))
         image_url = clean_text(item.get("image_url"))
         needs_product = bool(product_fields) or bool(item.get("image_url_changed") and image_url)
         if needs_product and not item.get("product_id"):
@@ -245,6 +335,7 @@ def sync_invoice_products(client, items, progress=None):
                 item.get("sapo_name") or item.get("original_name"),
                 item.get("sku"), item.get("barcode"), item.get("new_sale_price"),
                 item.get("unit_name"), item.get("image_url"),
+                cost_price=item.get("price"),
             )
             item.update({
                 "matched": True,
@@ -258,7 +349,18 @@ def sync_invoice_products(client, items, progress=None):
                 "barcode": clean_text(variant.get("barcode") or item.get("barcode")),
                 "system_sale_price": float(variant.get("price") or item.get("new_sale_price") or 0),
                 "generated_sku": False,
+                "initial_cost_pending": True,
+                "force_import_price": True,
             })
+            # Keep the created ID before verification so a retry cannot create
+            # a second product if Sapo fails to save the initial cost.
+            cost_response = client.put_variant(item["variant_id"],
+                                               {"cost": str(round(float(item["price"])))})
+            _verify_sapo_update(client, "variant", item["variant_id"],
+                                {"cost": str(round(float(item["price"])))},
+                                cost_response)
+            item["system_cost"] = float(item["price"])
+            item["initial_cost_pending"] = False
             created += 1
         elif action == "resolve_product":
             response = client.get_variant(item["variant_id"])
@@ -268,9 +370,11 @@ def sync_invoice_products(client, items, progress=None):
                 raise RuntimeError("Sapo không trả về mã sản phẩm để cập nhật thông tin")
             item["product_id"] = product_id
         elif action == "update_product":
-            client.put_product(item["product_id"], fields)
+            response = client.put_product(item["product_id"], fields)
+            product = _verify_sapo_update(client, "product", item["product_id"], fields, response)
+            if "name" in fields:
+                item["sapo_name"] = clean_text(product.get("name") or fields["name"])
             item["product_name_changed"] = False
-            item["unit_changed"] = False
             updated += 1
         elif action == "add_image":
             response = client.add_product_image(item["product_id"], fields)
@@ -280,7 +384,7 @@ def sync_invoice_products(client, items, progress=None):
             updated += 1
         else:
             response = client.put_variant(item["variant_id"], fields)
-            variant = response.get("variant", {}) if isinstance(response, dict) else {}
+            variant = _verify_sapo_update(client, "variant", item["variant_id"], fields, response)
             if "sku" in fields:
                 item["sku"] = clean_text(variant.get("sku") or fields["sku"])
                 item["generated_sku"] = False
@@ -294,6 +398,9 @@ def sync_invoice_products(client, items, progress=None):
             if "unit" in fields:
                 item["unit_name"] = clean_text(variant.get("unit") or fields["unit"])
                 item["unit_changed"] = False
+            if "cost" in fields:
+                item["system_cost"] = float(fields["cost"])
+                item["initial_cost_pending"] = False
             updated += 1
         if progress:
             progress(position, total, action, item)

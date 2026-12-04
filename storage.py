@@ -174,7 +174,7 @@ def export_sapo_excel(items, destination, template_path):
         invoice_price = round_vnd(item.get("price"))
         system_cost = round_vnd(item.get("system_cost"))
         # Sapo chỉ nhận giá nguyên. Để trống khi giá vốn không đổi để tránh cập nhật thừa.
-        sheet.cell(row, 9, None if invoice_price == system_cost else invoice_price)
+        sheet.cell(row, 9, None if invoice_price == system_cost and not item.get("force_import_price") else invoice_price)
         sheet.cell(row, 10, "")
         sheet.cell(row, 11, "")
         sheet.cell(row, 12, "")
